@@ -28,7 +28,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"math/big"
 	"os"
 	"os/exec"
@@ -37,7 +36,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -111,7 +109,8 @@ const (
 	findIssuerStr           = compareNameStrW<<compareShift | infoIssuerFlag  // CERT_FIND_ISSUER_STR_W
 	findSubjectCert         = compareSubjectCert << compareShift              // CERT_FIND_SUBJECT_CERT
 	signatureKeyUsage       = 0x80                                            // CERT_DIGITAL_SIGNATURE_KEY_USAGE
-	maxTolerance            = 5 * time.Minute
+	ppUniqueContainer       = 36                                              // PP_UNIQUE_CONTAINER
+	keyTempPrefix           = ".keytmp-"
 
 	// Legacy CryptoAPI flags
 	bCryptPadPKCS1 uintptr = 0x2
@@ -171,6 +170,7 @@ var (
 
 	// Key storage properties
 	nCryptAlgorithmGroupProperty = wide("Algorithm Group") // NCRYPT_ALGORITHM_GROUP_PROPERTY
+	nCryptNameProperty           = wide("Name")            // NCRYPT_NAME_PROPERTY
 	nCryptUniqueNameProperty     = wide("Unique Name")     // NCRYPT_UNIQUE_NAME_PROPERTY
 	nCryptECCCurveNameProperty   = wide("ECCCurveName")    // NCRYPT_ECC_CURVE_NAME_PROPERTY
 	nCryptImplTypeProperty       = wide("Impl Type")       // NCRYPT_IMPL_TYPE_PROPERTY
@@ -215,9 +215,11 @@ var (
 	ca   = wide("CA")
 	root = wide("ROOT")
 
-	crypt32 = windows.MustLoadDLL("crypt32.dll")
-	nCrypt  = windows.MustLoadDLL("ncrypt.dll")
+	advapi32 = windows.MustLoadDLL("advapi32.dll")
+	crypt32  = windows.MustLoadDLL("crypt32.dll")
+	nCrypt   = windows.MustLoadDLL("ncrypt.dll")
 
+	cryptGetProvParam                 = advapi32.MustFindProc("CryptGetProvParam")
 	certDeleteCertificateFromStore    = crypt32.MustFindProc("CertDeleteCertificateFromStore")
 	certFindCertificateInStore        = crypt32.MustFindProc("CertFindCertificateInStore")
 	certFreeCertificateChain          = crypt32.MustFindProc("CertFreeCertificateChain")
@@ -240,8 +242,12 @@ var (
 	// Path to icacls binary
 	icaclsPath = filepath.Join(os.Getenv("SystemRoot"), "System32", "icacls.exe")
 
+	errKeyFileHardlinked = errors.New("unexpected hardlink count")
+
 	// Test helpers
-	fnGetProperty = getProperty
+	fnGetProperty          = getProperty
+	fnCheckKeyOwner        = checkKeyOwner
+	fnLegacyCAPIUniqueName = legacyCAPIUniqueName
 )
 
 // pkcs1PaddingInfo is the BCRYPT_PKCS1_PADDING_INFO struct in bcrypt.h.
@@ -333,6 +339,8 @@ type WinCertStoreOptions struct {
 
 	// LegacyKey indicates whether to use a legacy key format compatible with CryptoAPI.
 	// When true, keys will be stored in a format accessible to older Windows applications.
+	// For CNG keys, Key.LegacyContainer is only looked up for RSA keys in stores
+	// opened with LegacyKey set to true.
 	LegacyKey bool
 
 	// CurrentUser indicates whether to use the current user's certificate store instead
@@ -787,8 +795,11 @@ func (w *WinCertStore) linkLegacy() error {
 	if err != nil {
 		return fmt.Errorf("unable to determine user SID: %v", err)
 	}
-	_, file := filepath.Split(k.LegacyContainer)
-	userContainer := fmt.Sprintf(`%s\Microsoft\Crypto\RSA\%s\%s`, os.Getenv("AppData"), sid, file)
+	appData := os.Getenv("AppData")
+	if !filepath.IsAbs(appData) {
+		return fmt.Errorf("invalid user key container location for SID %q", sid)
+	}
+	userContainer := filepath.Join(appData, "Microsoft", "Crypto", "RSA", sid, filepath.Base(k.LegacyContainer))
 
 	// Link the private key to the users private key store.
 	if err := copyFile(k.LegacyContainer, userContainer); err != nil {
@@ -980,9 +991,16 @@ func (w *WinCertStore) CertificateChain() ([][]*x509.Certificate, error) {
 
 // Key implements crypto.Signer and crypto.Decrypter for key based operations.
 type Key struct {
-	handle          uintptr
-	pub             crypto.PublicKey
-	Container       string
+	handle uintptr
+	pub    crypto.PublicKey
+	// Container is the CNG key's file path for software-backed CNG keys (empty
+	// for legacy CryptoAPI-only keys or when the key file fails the hardlink
+	// count check), or NCRYPT_UNIQUE_NAME_PROPERTY for hardware-backed keys.
+	Container string
+	// LegacyContainer is the CryptoAPI key file path. For CNG keys, the matching
+	// CryptoAPI file is only looked up for RSA keys in stores opened with
+	// LegacyKey set to true, using the container's PP_UNIQUE_CONTAINER name.
+	// Native CryptoAPI keys populate LegacyContainer directly.
 	LegacyContainer string
 	AlgorithmGroup  string
 }
@@ -1207,7 +1225,9 @@ func decrypt(kh uintptr, blob []byte, padding oaepPaddingInfo, flags uint32) ([]
 }
 
 // SetACL sets the requested permissions on each populated private key file
-// container (CNG and/or legacy CryptoAPI).
+// container (CNG and/or legacy CryptoAPI). For CNG keys, the matching legacy
+// file is only populated for RSA keys in stores opened with LegacyKey set to
+// true.
 func (k *Key) SetACL(access string, sid string, perm string) error {
 	if k.Container == "" && k.LegacyContainer == "" {
 		return errors.New("cannot set ACL: both key container paths are empty")
@@ -1228,26 +1248,16 @@ func (k *Key) SetACL(access string, sid string, perm string) error {
 // setACL sets permissions for the private key by wrapping the Microsoft
 // icacls utility. icacls is used for simplicity working with NTFS ACLs.
 func setACL(file, access, sid, perm string) error {
-	fi, err := os.Lstat(file)
-	if err != nil {
-		return fmt.Errorf("setACL unable to stat %s: %w", file, err)
-	}
-	if !fi.Mode().IsRegular() {
-		return fmt.Errorf("setACL target %s is not a regular file", file)
+	if err := validateKeyFile(file); err != nil {
+		return fmt.Errorf("setACL validating key file %q: %w", file, err)
 	}
 	deck.Infof("running: %s %s /L /%s %s:%s", icaclsPath, file, access, sid, perm)
-	// Parameter validation isn't required, icacls handles this on its own.
-	err = exec.Command(icaclsPath, file, "/L", "/"+access, sid+":"+perm).Run()
-	// Error 1798 can safely be ignored, because it occurs when trying to set an acl
-	// for a non-existend sid, which only happens for certain permissions needed on later
-	// versions of Windows.
-	if err1, ok := err.(*exec.ExitError); ok && !strings.Contains(err1.Error(), "1798") {
-		deck.Infof("ignoring error while %sing '%s' access to %s for sid: %v", access, perm, file, sid)
-		return nil
-	} else if err1 != nil {
-		return fmt.Errorf("setACL is unable to %s %s access on %s to sid %s, %v", access, perm, file, sid, err1)
-	} else if !ok && err != nil {
-		return fmt.Errorf("setACL failed to pull exit error while %s %s access on %s to sid %s, %v", access, perm, file, sid, err)
+	if err := exec.Command(icaclsPath, file, "/L", "/"+access, sid+":"+perm).Run(); err != nil {
+		// Ignore 1332 (ERROR_NONE_MAPPED): the SID has no account on this host.
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1332 {
+			return fmt.Errorf("setACL unable to %s %s access on %q to sid %s: %w", access, perm, file, sid, err)
+		}
 	}
 	return nil
 }
@@ -1282,7 +1292,12 @@ func (w *WinCertStore) Key() (Credential, error) {
 		return nil, fmt.Errorf("NCryptOpenKey for container %q returned %X: %v", container, r, err)
 	}
 
-	return keyMetadata(kh, w)
+	k, err := keyMetadata(kh, w)
+	if err != nil {
+		_ = freeObject(kh)
+		return nil, err
+	}
+	return k, nil
 }
 
 // CertKey wraps CryptAcquireCertificatePrivateKey. It obtains the CNG private
@@ -1393,7 +1408,12 @@ func (w *WinCertStore) generateECDSA(algID string) (crypto.Signer, error) {
 		return nil, fmt.Errorf("NCryptFinalizeKey returned %X: %v", r, err)
 	}
 
-	return keyMetadata(kh, w)
+	k, err := keyMetadata(kh, w)
+	if err != nil {
+		_ = freeObject(kh)
+		return nil, err
+	}
+	return k, nil
 }
 
 func (w *WinCertStore) generateRSA(keySize int) (crypto.Signer, error) {
@@ -1452,7 +1472,12 @@ func (w *WinCertStore) generateRSA(keySize int) (crypto.Signer, error) {
 		return nil, fmt.Errorf("NCryptFinalizeKey returned %X: %v", r, err)
 	}
 
-	return keyMetadata(kh, w)
+	k, err := keyMetadata(kh, w)
+	if err != nil {
+		_ = freeObject(kh)
+		return nil, err
+	}
+	return k, nil
 }
 
 func keyMetadata(kh uintptr, store *WinCertStore) (*Key, error) {
@@ -1477,21 +1502,31 @@ func keyMetadata(kh uintptr, store *WinCertStore) (*Key, error) {
 
 	// Populate key storage locations for software backed keys.
 	var lc string
-
+	alg, err := getPropertyStr(kh, nCryptAlgorithmGroupProperty)
+	if err != nil {
+		return nil, fmt.Errorf("unable to determine key algorithm: %v", err)
+	}
 	// Functions like cert() pull certs from the local store *regardless*
 	// of the provider OpenWinCertStore was given. This means we cannot rely on
 	// store.Prov to tell us which provider a given key resides in. Instead, we
 	// lookup the provider directly from the key properties.
 	if (impl & nCryptImplSoftwareFlag) != 0 {
-		uc, lc, err = softwareKeyContainers(uc, store.storeDomain())
-		if err != nil {
-			return nil, err
+		var keyName string
+		if alg == "RSA" && store.ProvName == ProviderMSLegacy {
+			// Decode NCRYPT_NAME_PROPERTY as UTF-16LE to preserve non-ASCII names.
+			if raw, err := fnGetProperty(kh, nCryptNameProperty); err != nil {
+				deck.Warningf("unable to determine key name for %q: %v", uc, err)
+			} else if len(raw) >= 2 {
+				u16 := make([]uint16, len(raw)/2)
+				for i := range u16 {
+					u16[i] = binary.LittleEndian.Uint16(raw[i*2:])
+				}
+				keyName = windows.UTF16ToString(u16)
+			}
 		}
-	}
-
-	alg, err := getPropertyStr(kh, nCryptAlgorithmGroupProperty)
-	if err != nil {
-		return nil, fmt.Errorf("unable to determine key algorithm: %v", err)
+		if uc, lc, err = softwareKeyContainers(uc, keyName, alg, store.ProvName, store.storeDomain()); err != nil {
+			return nil, fmt.Errorf("unable to resolve key container files: %w", err)
+		}
 	}
 	var pub crypto.PublicKey
 	switch alg {
@@ -1795,120 +1830,226 @@ func (w *WinCertStore) storeHandle(provider uint32, store *uint16) (windows.Hand
 }
 
 // copyFile copies the contents of one file from one location to another
-func copyFile(from, to string) error {
-	source, err := os.Open(from)
+func copyFile(from, to string) (err error) {
+	sourceH, err := openKeyFile(from, windows.GENERIC_READ)
 	if err != nil {
-		return fmt.Errorf("os.Open(%s) returned: %v", from, err)
+		return fmt.Errorf("opening source key %q: %w", from, err)
 	}
+	source := os.NewFile(uintptr(sourceH), from)
 	defer source.Close()
-
-	dest, err := os.OpenFile(to, os.O_RDWR|os.O_CREATE, 0666)
+	tmp, err := os.CreateTemp(filepath.Dir(to), keyTempPrefix+"*")
 	if err != nil {
-		return fmt.Errorf("os.OpenFile(%s) returned: %v", to, err)
+		return fmt.Errorf("creating temporary key for %q: %w", to, err)
 	}
-	defer dest.Close()
-
-	_, err = io.Copy(dest, source)
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+	_, copyErr := io.Copy(tmp, source)
+	if err = errors.Join(copyErr, tmp.Sync(), tmp.Close()); err != nil {
+		return fmt.Errorf("writing destination key %q: %w", to, err)
+	}
+	err = os.Rename(tmp.Name(), to)
+	if errors.Is(err, os.ErrPermission) {
+		// Existing CryptoAPI keys may carry system or read-only attributes.
+		if vErr := validateKeyFile(to); vErr == nil {
+			if p, pErr := windows.UTF16PtrFromString(to); pErr == nil && windows.SetFileAttributes(p, windows.FILE_ATTRIBUTE_NORMAL) == nil {
+				err = os.Rename(tmp.Name(), to)
+			}
+		}
+	}
 	if err != nil {
-		return fmt.Errorf("io.Copy(%q, %q) returned: %v", to, from, err)
+		return fmt.Errorf("replacing destination key %q: %w", to, err)
 	}
-
 	return nil
 }
 
 // softwareKeyContainers returns the CNG and legacy CryptoAPI file paths for a
-// software-backed key. Either path may be empty when only one backing key file
-// is present on disk.
+// software-backed key.
+//
+// For CNG-primary keys, the matching CryptoAPI file is looked up only when alg
+// is "RSA" and provName is ProviderMSLegacy, using keyName via
+// CryptAcquireContext and PP_UNIQUE_CONTAINER. Missing, invalid, or untrusted
+// legacy peer files are skipped with a warning, leaving the legacy path empty.
+// For CryptoAPI-primary keys, only the CryptoAPI path is returned.
+//
+// If the key's own file fails validation only because its hardlink count is not
+// 1 (and the other path does not fail for a separate reason), both paths are
+// returned empty with a warning so signing can continue while SetACL and
+// copyFile still reject the hardlinked file. Other validation errors remain
+// fatal.
 // https://docs.microsoft.com/en-us/windows/win32/api/ncrypt/nf-ncrypt-ncryptfinalizekey.
-func softwareKeyContainers(uniqueID string, storeDomain uint32) (string, string, error) {
-	var cngRoot, capiRoot string
+func softwareKeyContainers(uniqueID, keyName, alg, provName string, storeDomain uint32) (string, string, error) {
+	var root, capiSub string
 	switch storeDomain {
 	case certStoreLocalMachine:
-		cngRoot = os.Getenv("ProgramData") + `\Microsoft\Crypto\Keys\`
-		capiRoot = os.Getenv("ProgramData") + `\Microsoft\Crypto\RSA\MachineKeys\`
+		root, capiSub = os.Getenv("ProgramData"), "MachineKeys"
 	case certStoreCurrentUser:
-		cngRoot = os.Getenv("AppData") + `\Microsoft\Crypto\Keys\`
 		sid, err := UserSID()
 		if err != nil {
-			return "", "", fmt.Errorf("unable to determine user SID: %v", err)
+			return "", "", fmt.Errorf("unable to determine user SID: %w", err)
 		}
-		capiRoot = fmt.Sprintf(`%s\Microsoft\Crypto\RSA\%s\`, os.Getenv("AppData"), sid)
+		root, capiSub = os.Getenv("AppData"), sid
 	default:
 		return "", "", fmt.Errorf("unexpected store domain %d", storeDomain)
 	}
-
-	// Determine the key type, so that we know which container we are
-	// working with.
-	var keyType, cng, capi string
-	if _, err := os.Stat(cngRoot + uniqueID); err == nil {
-		keyType = "CNG"
+	if !filepath.IsAbs(root) || !isSimpleFileName(uniqueID) {
+		return "", "", fmt.Errorf("invalid key container location for %q", uniqueID)
 	}
-	if _, err := os.Stat(capiRoot + uniqueID); err == nil {
-		keyType = "CAPI"
-	}
+	cngRoot := filepath.Join(root, "Microsoft", "Crypto", "Keys")
+	capiRoot := filepath.Join(root, "Microsoft", "Crypto", "RSA", capiSub)
+	capiPath := filepath.Join(capiRoot, uniqueID)
+	cngPath := filepath.Join(cngRoot, uniqueID)
 
-	// Generate the container path for the keyType we already have,
-	// and lookup the container path for the keyType we need to infer.
-	var err error
-	switch keyType {
-	case "CNG":
-		cng = cngRoot + uniqueID
-		capi, err = keyMatch(cng, capiRoot)
-		if err != nil {
-			return "", "", fmt.Errorf("error locating legacy key: %v", err)
+	capiErr := validateKeyFile(capiPath)
+	if capiErr == nil {
+		return "", capiPath, nil
+	}
+	cngErr := validateKeyFile(cngPath)
+	if cngErr != nil {
+		capiHardlinked := errors.Is(capiErr, errKeyFileHardlinked)
+		cngHardlinked := errors.Is(cngErr, errKeyFileHardlinked)
+		if (capiHardlinked || cngHardlinked) && (capiHardlinked || errors.Is(capiErr, os.ErrNotExist)) && (cngHardlinked || errors.Is(cngErr, os.ErrNotExist)) {
+			deck.Warningf("key container file for %q has unexpected hardlink count; leaving container paths empty: %v", uniqueID, errors.Join(cngErr, capiErr))
+			return "", "", nil
 		}
-	case "CAPI":
-		capi = capiRoot + uniqueID
-		cng, err = keyMatch(capi, cngRoot)
-		if err != nil {
-			return "", "", fmt.Errorf("unable to locate CNG key: %v", err)
-		}
-	default:
-		return "", "", fmt.Errorf("unexpected key type %q", keyType)
+		return "", "", fmt.Errorf("unexpected key type for %q: %w", uniqueID, errors.Join(cngErr, capiErr))
 	}
-
-	return cng, capi, nil
+	var lc string
+	if alg == "RSA" && provName == ProviderMSLegacy {
+		legacyName, err := fnLegacyCAPIUniqueName(keyName, storeDomain)
+		switch {
+		case err != nil:
+			deck.Warningf("unable to look up legacy CryptoAPI container for %q: %v", keyName, err)
+		case legacyName == "":
+			deck.Warningf("no legacy CryptoAPI container found for %q", keyName)
+		case !isSimpleFileName(legacyName):
+			deck.Warningf("ignoring invalid legacy CryptoAPI container name %q for %q", legacyName, keyName)
+		default:
+			cand := filepath.Join(capiRoot, legacyName)
+			if err := validateKeyFile(cand); err != nil {
+				deck.Warningf("ignoring invalid legacy CryptoAPI container file %q: %v", cand, err)
+			} else {
+				lc = cand
+			}
+		}
+	}
+	return cngPath, lc, nil
 }
 
-// keyMatch takes a known path to a private key and searches for a
-// matching key in a provided directory.
-//
-// TODO: Find a more deterministic way to link CNG and CAPI keys than
-// comparing modification times.
-func keyMatch(keyPath, dir string) (string, error) {
-	key, err := os.Lstat(keyPath)
+// legacyCAPIUniqueName returns the CryptoAPI PP_UNIQUE_CONTAINER filename for
+// keyName in ProviderMSLegacy without creating a new container. An empty name
+// returns "", nil.
+func legacyCAPIUniqueName(keyName string, storeDomain uint32) (string, error) {
+	if keyName == "" {
+		return "", nil
+	}
+	containerW, err := windows.UTF16PtrFromString(keyName)
 	if err != nil {
-		return "", fmt.Errorf("unable to determine key creation date: %v", err)
+		return "", err
 	}
-	if !key.Mode().IsRegular() {
-		return "", fmt.Errorf("key path %q is not a regular file", keyPath)
+	flags := uint32(windows.CRYPT_SILENT)
+	if storeDomain == certStoreLocalMachine {
+		flags |= windows.CRYPT_MACHINE_KEYSET
 	}
-	files, err := ioutil.ReadDir(dir)
-	if err != nil {
-		return "", fmt.Errorf("unable to locate search directory: %v", err)
+	var prov windows.Handle
+	if err := windows.CryptAcquireContext(&prov, containerW, wide(ProviderMSLegacy), windows.PROV_RSA_FULL, flags); err != nil {
+		return "", err
 	}
-	// A matching key is present in the target directory when it has a modified
-	// timestamp within 5 minutes of the known key. Checking the timestamp is
-	// necessary to select the right key. Typically, there are several machine
-	// keys present, only one of which was created at the same time as the
-	// known key.
-	var bestMatch string
-	minDiff := time.Duration(1<<63 - 1)
+	defer windows.CryptReleaseContext(prov, 0)
+	var n uint32
+	if r, _, err := cryptGetProvParam.Call(uintptr(prov), ppUniqueContainer, 0, uintptr(unsafe.Pointer(&n)), 0); r == 0 {
+		return "", fmt.Errorf("CryptGetProvParam(PP_UNIQUE_CONTAINER) size check failed: %w", err)
+	}
+	if n == 0 {
+		return "", nil
+	}
+	buf := make([]byte, n)
+	if r, _, err := cryptGetProvParam.Call(uintptr(prov), ppUniqueContainer, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&n)), 0); r == 0 {
+		return "", fmt.Errorf("CryptGetProvParam(PP_UNIQUE_CONTAINER) failed: %w", err)
+	}
+	return strings.TrimRight(string(buf[:n]), "\x00"), nil
+}
 
-	for _, f := range files {
-		if !f.Mode().IsRegular() {
-			continue
-		}
-		diff := key.ModTime().Sub(f.ModTime())
-		if diff < 0 {
-			diff = -diff
-		}
-		if diff <= maxTolerance && diff < minDiff {
-			minDiff = diff
-			bestMatch = filepath.Join(dir, f.Name())
+func isSimpleFileName(name string) bool {
+	return filepath.IsLocal(name) && name != "." && !strings.ContainsAny(name, `/\`+"\x00")
+}
+
+func isTrustedKeyOwner(owner, caller *windows.SID) bool {
+	return owner != nil && owner.IsValid() && (owner.IsWellKnown(windows.WinLocalSystemSid) || owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) || (caller != nil && caller.IsValid() && owner.Equals(caller)))
+}
+
+func checkKeyOwner(path string, h windows.Handle) error {
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("querying file owner: %w", err)
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return err
+	}
+	if isTrustedKeyOwner(owner, nil) {
+		return nil
+	}
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("reading caller token user: %w", err)
+	}
+	if isTrustedKeyOwner(owner, tu.User.Sid) {
+		return nil
+	}
+	return fmt.Errorf("untrusted key file owner %v for %q", owner, path)
+}
+
+// validateKeyFile opens path and verifies it is a regular, non-reparse-point
+// file with exactly one hardlink and a trusted owner (SYSTEM, Administrators,
+// or the current process token user), then closes the handle before returning.
+func validateKeyFile(path string) error {
+	h, err := openKeyFile(path, windows.READ_CONTROL)
+	if err != nil {
+		return err
+	}
+	windows.CloseHandle(h)
+	return nil
+}
+
+// openKeyFile opens an existing key file with access and verifies it is a
+// regular file (not a directory or reparse point), has exactly one hardlink,
+// and has a trusted owner (SYSTEM, Administrators, or the current process token
+// user).
+//
+// It uses FILE_FLAG_OPEN_REPARSE_POINT to inspect symlinks and junctions
+// instead of following them, FILE_FLAG_BACKUP_SEMANTICS so directories can be
+// opened and rejected explicitly, and FILE_SHARE_DELETE so concurrent
+// replacement is not blocked. On success, the caller owns the returned handle
+// and must close it; on error, openKeyFile closes the handle before returning.
+func openKeyFile(path string, access uint32) (windows.Handle, error) {
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	h, err := windows.CreateFile(ptr, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	var info windows.ByHandleFileInformation
+	const badAttrs = windows.FILE_ATTRIBUTE_DIRECTORY | windows.FILE_ATTRIBUTE_REPARSE_POINT
+	switch err = windows.GetFileInformationByHandle(h, &info); {
+	case err != nil:
+		err = fmt.Errorf("reading file information for %q: %w", path, err)
+	case info.FileAttributes&badAttrs != 0:
+		err = fmt.Errorf("%q is not a regular file", path)
+	default:
+		if err = fnCheckKeyOwner(path, h); err == nil {
+			if info.NumberOfLinks == 1 {
+				return h, nil
+			}
+			err = fmt.Errorf("%q has %w %d", path, errKeyFileHardlinked, info.NumberOfLinks)
 		}
 	}
-	return bestMatch, nil
+	windows.CloseHandle(h)
+	return windows.InvalidHandle, err
 }
 
 // Verify interface conformance.
